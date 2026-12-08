@@ -12,6 +12,9 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 export const DEFAULT_API_URL = 'https://api.mobileboost.io'
+export const API_KEYS_URL = 'https://platform.mobileboost.io/settings/api-keys'
+export const TUNNEL_DOCS_URL = 'https://docs.mobileboost.io/test-agent/local-testing'
+export const REST_DOCS_URL = 'https://docs.mobileboost.io/engineer-tooling/feature-testing-rest-api'
 
 /** What the process exits with. An agent branches on these. */
 export const EXIT = {
@@ -102,7 +105,9 @@ Start options:
   --os-version <version>   For example 15.0.
   --offline                Test with the app's network switched off (virtual devices).
   --network-conditions <json>   Or @file with the JSON in it.
-  --tunnel <name>          The MobileBoost Local tunnel the app reaches private hosts through.
+  --tunnel <name>          The MobileBoost Local tunnel the app reaches private hosts through
+                           (localhost, a staging API behind a VPN). How to start one:
+                           ${TUNNEL_DOCS_URL}
   --launch-param <name=value>   Repeatable.
   --wait                   Wait for the result (see "wait").
   --follow                 Stay until the test is over, however long it takes. "run" is
@@ -113,7 +118,8 @@ Start options:
                            without the answer and the question is in the report.
 
 Environment:
-  MOBILEBOOST_API_KEY      A full-access API key (Settings > API Keys). Required.
+  MOBILEBOOST_API_KEY      A full-access API key, created at
+                           ${API_KEYS_URL}. Required.
   MOBILEBOOST_API_URL      Default ${DEFAULT_API_URL}. Must be https.
 
 An answer that starts with - goes after "--": answer <id> <questionId> -- "-1 is right".
@@ -180,15 +186,15 @@ function client(env, fetchImpl, io) {
   const key = (env.MOBILEBOOST_API_KEY || '').trim()
   if (!key) {
     throw new UsageError(
-      'MOBILEBOOST_API_KEY is not set. Create a full-access key in the web app under ' +
-        'Settings > API Keys and export it in your shell. Never paste it into a chat.',
+      `MOBILEBOOST_API_KEY is not set. Create a full-access key at ${API_KEYS_URL} ` +
+        'and export it in your shell. Never paste it into a chat.',
     )
   }
   // Checked here, not by fetch: its complaint about a header quotes the header.
   if (!/^[\x21-\x7e]+$/.test(key)) {
     throw new UsageError(
       'MOBILEBOOST_API_KEY contains a space, a line break or another character a key ' +
-        'cannot have. Copy it again from Settings > API Keys.',
+        `cannot have. Copy it again from ${API_KEYS_URL}.`,
     )
   }
   const base = apiBase(env)
@@ -688,7 +694,7 @@ async function featureTest(call, [command, ...args], io) {
 
 const SKILL_NAME = 'mobileboost-feature-test'
 /** The skill's files, relative to its folder. */
-const SKILL_FILES = ['SKILL.md', join('references', 'rest-api.md')]
+const SKILL_FILES = ['SKILL.md', join('references', 'tunnels.md'), join('references', 'rest-api.md')]
 const POINTER_START = '<!-- mobileboost:start'
 const POINTER_END = '<!-- mobileboost:end -->'
 
@@ -703,6 +709,19 @@ async function skillText() {
 /** The skill without its frontmatter: what goes into CLAUDE.md or AGENTS.md. */
 export function instructionsFrom(skill) {
   return skill.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '')
+}
+
+/**
+ * What `agent-instructions` prints, for an agent without the skill: the skill's text and,
+ * after it, the reference files it points to, each under its name.
+ */
+async function instructionsText() {
+  const parts = [instructionsFrom(await skillText()).trimEnd()]
+  for (const file of SKILL_FILES.slice(1)) {
+    const text = await readFile(join(HERE, '..', 'skill', file), 'utf8')
+    parts.push(`---\n\n<!-- ${file.split('\\').join('/')} -->\n\n${text.trimEnd()}`)
+  }
+  return parts.join('\n\n')
 }
 
 /** The skill as installed: a line after the frontmatter says which version wrote it. */
@@ -726,7 +745,9 @@ export function instructionsPointer(version) {
     '',
     'When the user asks to test an iOS or Android change on MobileBoost, or these',
     'instructions require it, run `mobileboost agent-instructions` and follow what it prints.',
-    'Without the command, see https://docs.mobileboost.io/engineer-tooling/feature-testing-rest-api.',
+    `Without the command, use the REST API: ${REST_DOCS_URL}.`,
+    `The API key is a full-access key from ${API_KEYS_URL}, in MOBILEBOOST_API_KEY.`,
+    `A backend only this machine or network reaches needs a tunnel: ${TUNNEL_DOCS_URL}.`,
     POINTER_END,
   ].join('\n')
 }
@@ -888,7 +909,7 @@ export async function run(argv, env, io, fetchImpl = fetch) {
         return EXIT.ok
       }
       parse(rest, {})
-      io.out(instructionsFrom(await skillText()).trimEnd())
+      io.out(await instructionsText())
       return EXIT.ok
     }
     if (group === 'skill') {

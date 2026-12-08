@@ -529,7 +529,14 @@ test('the skill is shipped, installable and printable as plain instructions', as
   assert.equal(printed.code, EXIT.ok)
   assert.match(printed.stdout, /^# Testing app changes with MobileBoost/)
   assert.doesNotMatch(printed.stdout, /Written by mobileboost/)
-  assert.equal(printed.stdout, instructionsFrom(await readFile(new URL('../skill/SKILL.md', import.meta.url), 'utf8')).trimEnd())
+  const body = instructionsFrom(await readFile(new URL('../skill/SKILL.md', import.meta.url), 'utf8')).trimEnd()
+  assert.ok(printed.stdout.startsWith(body))
+  // Without the skill, the files it points to come with the instructions.
+  assert.match(printed.stdout, /<!-- references\/tunnels\.md -->\n\n# MobileBoost Local tunnels/)
+  assert.match(printed.stdout, /<!-- references\/rest-api\.md -->\n\n# The REST API with curl/)
+  assert.match(printed.stdout, /mb-local --daemon start/)
+  const tunnels = await readFile(join(folder, 'mobileboost-feature-test', 'references', 'tunnels.md'), 'utf8')
+  assert.match(tunnels, /https:\/\/docs\.mobileboost\.io\/test-agent\/local-testing/)
   assert.equal(requests.length, 0)
 })
 
@@ -556,6 +563,18 @@ test('the skill leaves the decision to test to the user and stays small', async 
   // The curl calls live in a reference file, loaded only when the command is missing.
   assert.doesNotMatch(skill, /POST \/feature-tests\/builds/)
   assert.match(skill, /references\/rest-api\.md/)
+  assert.match(skill, /references\/tunnels\.md/)
+  assert.match(skill, /https:\/\/platform\.mobileboost\.io\/settings\/api-keys/)
+  assert.match(skill, /https:\/\/docs\.mobileboost\.io\/test-agent\/local-testing/)
+})
+
+test('a missing key says where to create one, and help says where tunnels are explained', async () => {
+  const missing = await cli(['feature-test', 'list'], { MOBILEBOOST_API_KEY: '' })
+  assert.equal(missing.code, EXIT.usage)
+  assert.match(missing.json.error, /https:\/\/platform\.mobileboost\.io\/settings\/api-keys/)
+  const help = await cli(['--help'])
+  assert.match(help.stdout, /https:\/\/docs\.mobileboost\.io\/test-agent\/local-testing/)
+  assert.equal(requests.length, 0)
 })
 
 test('skill install writes for the user alone unless asked for the project', async () => {
@@ -616,6 +635,8 @@ test('agent-instructions install adds one short pointer and updates it in place'
   const pointer = await readFile(file, 'utf8')
   assert.ok(pointer.split('\n').length <= 10)
   assert.match(pointer, /run `mobileboost agent-instructions`/)
+  assert.match(pointer, /https:\/\/platform\.mobileboost\.io\/settings\/api-keys/)
+  assert.match(pointer, /https:\/\/docs\.mobileboost\.io\/test-agent\/local-testing/)
   assert.match(pointer, new RegExp(`written by mobileboost ${VERSION.replace(/\./g, '\\.')}`))
 
   assert.equal((await cli(['agent-instructions', 'install'], {}, { cwd })).json.action, 'unchanged')
