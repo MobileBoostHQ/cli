@@ -6,6 +6,7 @@
 
 import { lstat, readFile, stat, mkdir, writeFile } from 'node:fs/promises'
 import { openAsBlob } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -81,7 +82,8 @@ Usage:
   mobileboost feature-test list [--limit <n>]
   mobileboost build upload <file> [--platform ios|android]
   mobileboost agent-instructions
-  mobileboost skill install [--dir <folder>]
+  mobileboost agent-instructions install [--file <path>]
+  mobileboost skill install [--project | --dir <folder>] [--force]
 
 Start options:
   --description <text>     What changed, where it is in the app, what should happen.
@@ -115,6 +117,17 @@ Environment:
   MOBILEBOOST_API_URL      Default ${DEFAULT_API_URL}. Must be https.
 
 An answer that starts with - goes after "--": answer <id> <questionId> -- "-1 is right".
+
+For coding agents:
+  skill install            Writes the Claude Code skill for you alone, to
+                           ~/.claude/skills/mobileboost-feature-test/. --project writes it
+                           to .claude/skills/ in this repository instead, for the whole team
+                           once committed. --dir <folder> chooses another folder. An edited
+                           or older skill is kept unless you pass --force.
+  agent-instructions       Prints the instructions for any coding agent.
+  agent-instructions install   Adds a short pointer to them to AGENTS.md in this repository
+                           (--file chooses another file). Running it again updates the
+                           pointer instead of adding a second one.
 
 Output is JSON on stdout. A test comes with a "nextStep" that says what to do next;
 an error is {"error": ...}.
@@ -673,6 +686,16 @@ async function featureTest(call, [command, ...args], io) {
   }
 }
 
+const SKILL_NAME = 'mobileboost-feature-test'
+/** The skill's files, relative to its folder. */
+const SKILL_FILES = ['SKILL.md', join('references', 'rest-api.md')]
+const POINTER_START = '<!-- mobileboost:start'
+const POINTER_END = '<!-- mobileboost:end -->'
+
+async function packageVersion() {
+  return JSON.parse(await readFile(join(HERE, '..', 'package.json'), 'utf8')).version
+}
+
 async function skillText() {
   return readFile(join(HERE, '..', 'skill', 'SKILL.md'), 'utf8')
 }
@@ -680,6 +703,156 @@ async function skillText() {
 /** The skill without its frontmatter: what goes into CLAUDE.md or AGENTS.md. */
 export function instructionsFrom(skill) {
   return skill.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n+/, '')
+}
+
+/** The skill as installed: a line after the frontmatter says which version wrote it. */
+export function stampSkill(skill, version, update = 'mobileboost skill install --force') {
+  return skill.replace(
+    /^(---\r?\n[\s\S]*?\r?\n---\r?\n)/,
+    `$1<!-- Written by mobileboost ${version}. Update it with: ${update} -->\n`,
+  )
+}
+
+/** The version a skill file says wrote it, or null. */
+export function stampedVersion(text) {
+  return /<!-- Written by mobileboost ([^ ]+)\. /.exec(text ?? '')?.[1] ?? null
+}
+
+/** The short AGENTS.md section that points an agent at the full instructions. */
+export function instructionsPointer(version) {
+  return [
+    `${POINTER_START} written by mobileboost ${version}; \`mobileboost agent-instructions install\` updates it -->`,
+    '## Testing app changes with MobileBoost',
+    '',
+    'When the user asks to test an iOS or Android change on MobileBoost, or these',
+    'instructions require it, run `mobileboost agent-instructions` and follow what it prints.',
+    'Without the command, see https://docs.mobileboost.io/engineer-tooling/feature-testing-rest-api.',
+    POINTER_END,
+  ].join('\n')
+}
+
+/** `text` with the pointer added, or the pointer already in it replaced. */
+export function withPointer(text, pointer) {
+  const start = text.indexOf(POINTER_START)
+  if (start === -1) {
+    if (!text) return pointer + '\n'
+    return text + (text.endsWith('\n') ? '' : '\n') + '\n' + pointer + '\n'
+  }
+  const end = text.indexOf(POINTER_END, start)
+  if (end === -1) throw new UsageError(`Found "${POINTER_START}" without "${POINTER_END}": fix the file by hand`)
+  return text.slice(0, start) + pointer + text.slice(end + POINTER_END.length)
+}
+
+/** The top of the git repository `cwd` is in, or `cwd` outside one. */
+async function repositoryRoot(cwd) {
+  for (let folder = cwd; ; folder = dirname(folder)) {
+    try {
+      await lstat(join(folder, '.git'))
+      return folder
+    } catch {
+      // Not here: look one folder up.
+    }
+    if (dirname(folder) === folder) return cwd
+  }
+}
+
+/** The file's text, null when it does not exist; never through a link. */
+async function readOwnFile(path) {
+  try {
+    if ((await lstat(path)).isSymbolicLink()) throw new UsageError(`${path} is a link: not writing through it`)
+  } catch (error) {
+    if (error instanceof UsageError) throw error
+    return null
+  }
+  try {
+    return await readFile(path, 'utf8')
+  } catch (error) {
+    throw new UsageError(`Cannot read ${path}: ${error.code || error.message}`)
+  }
+}
+
+/** A folder we are about to write into must not be a link to somewhere else. */
+async function refuseLinkedFolder(path) {
+  try {
+    if ((await lstat(path)).isSymbolicLink()) throw new UsageError(`${path} is a link: not writing through it`)
+  } catch (error) {
+    if (error instanceof UsageError) throw error
+  }
+}
+
+async function writeOwnFile(path, text) {
+  try {
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, text)
+  } catch (error) {
+    throw new UsageError(`Cannot write ${path}: ${error.code || error.message}`)
+  }
+}
+
+async function installSkill(args, env, cwd) {
+  const { values } = parse(args, {
+    dir: { type: 'string' },
+    project: { type: 'boolean' },
+    force: { type: 'boolean' },
+  })
+  if (values.dir && values.project) throw new UsageError('Pass --project or --dir, not both')
+  const scope = values.dir ? 'dir' : values.project ? 'project' : 'user'
+  const base =
+    values.dir ||
+    (values.project
+      ? join(await repositoryRoot(cwd), '.claude', 'skills')
+      : join(env.HOME || homedir(), '.claude', 'skills'))
+  const folder = join(base, SKILL_NAME)
+  const version = await packageVersion()
+  const update = `mobileboost skill install${
+    scope === 'project' ? ' --project' : scope === 'dir' ? ' --dir <folder>' : ''
+  } --force`
+  const wanted = {}
+  for (const file of SKILL_FILES) {
+    const text = await readFile(join(HERE, '..', 'skill', file), 'utf8')
+    wanted[file] = file === 'SKILL.md' ? stampSkill(text, version, update) : text
+  }
+  await refuseLinkedFolder(folder)
+  await refuseLinkedFolder(join(folder, 'references'))
+  const existing = {}
+  for (const file of SKILL_FILES) existing[file] = await readOwnFile(join(folder, file))
+  const present = SKILL_FILES.some((file) => existing[file] !== null)
+  const differs = SKILL_FILES.some((file) => existing[file] !== null && existing[file] !== wanted[file])
+  const previousVersion = stampedVersion(existing['SKILL.md'])
+  if (differs && !values.force) {
+    const why =
+      previousVersion && previousVersion !== version
+        ? `was written by mobileboost ${previousVersion}, this is ${version}`
+        : previousVersion
+          ? 'was edited'
+          : 'was edited or written by an earlier mobileboost'
+    throw new UsageError(
+      `The skill in ${folder} ${why}: pass --force to replace it (this drops any edits to it)`,
+    )
+  }
+  for (const file of SKILL_FILES) {
+    if (existing[file] !== wanted[file]) await writeOwnFile(join(folder, file), wanted[file])
+  }
+  return {
+    installed: join(folder, 'SKILL.md'),
+    scope,
+    version,
+    replaced: differs,
+    ...(present && previousVersion !== version ? { previousVersion } : {}),
+  }
+}
+
+async function installPointer(args, cwd) {
+  const { values } = parse(args, { file: { type: 'string' } })
+  const file = values.file || join(await repositoryRoot(cwd), 'AGENTS.md')
+  const before = await readOwnFile(file)
+  const after = withPointer(before ?? '', instructionsPointer(await packageVersion()))
+  if (after === before) return { file, action: 'unchanged' }
+  await writeOwnFile(file, after)
+  return {
+    file,
+    action: before === null ? 'created' : before.includes(POINTER_START) ? 'updated' : 'added',
+  }
 }
 
 /**
@@ -706,43 +879,23 @@ export async function run(argv, env, io, fetchImpl = fetch) {
       return EXIT.ok
     }
     if (group === '--version' || group === '-v') {
-      const pkg = JSON.parse(await readFile(join(HERE, '..', 'package.json'), 'utf8'))
-      io.out(pkg.version)
+      io.out(await packageVersion())
       return EXIT.ok
     }
     if (group === 'agent-instructions') {
+      if (rest[0] === 'install') {
+        io.out(JSON.stringify(await installPointer(rest.slice(1), io.cwd || process.cwd()), null, 2))
+        return EXIT.ok
+      }
       parse(rest, {})
       io.out(instructionsFrom(await skillText()).trimEnd())
       return EXIT.ok
     }
     if (group === 'skill') {
-      if (rest[0] !== 'install') throw new UsageError('Usage: mobileboost skill install [--dir <folder>]')
-      const { values } = parse(rest.slice(1), {
-        dir: { type: 'string' },
-        force: { type: 'boolean' },
-      })
-      const folder = join(values.dir || join('.claude', 'skills'), 'mobileboost-feature-test')
-      const target = join(folder, 'SKILL.md')
-      const skill = await skillText()
-      let existing = null
-      try {
-        if ((await lstat(target)).isSymbolicLink()) {
-          throw new UsageError(`${target} is a link: not writing through it`)
-        }
-        existing = await readFile(target, 'utf8')
-      } catch (error) {
-        if (error instanceof UsageError) throw error
+      if (rest[0] !== 'install') {
+        throw new UsageError('Usage: mobileboost skill install [--project | --dir <folder>] [--force]')
       }
-      if (existing !== null && existing !== skill && !values.force) {
-        throw new UsageError(`${target} exists and differs: pass --force to replace it`)
-      }
-      try {
-        await mkdir(folder, { recursive: true })
-        await writeFile(target, skill)
-      } catch (error) {
-        throw new UsageError(`Cannot write ${target}: ${error.code || error.message}`)
-      }
-      io.out(JSON.stringify({ installed: target, replaced: existing !== null && existing !== skill }, null, 2))
+      io.out(JSON.stringify(await installSkill(rest.slice(1), env, io.cwd || process.cwd()), null, 2))
       return EXIT.ok
     }
     if (group === 'build') {
