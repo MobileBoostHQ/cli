@@ -1,5 +1,5 @@
 {
-  "name": "@mobileboost/cli",
+  "name": "mobileboost",
   "version": "0.1.0",
   "description": "Have a MobileBoost test agent test your change on a real device, from a terminal or a coding agent.",
   "type": "module",

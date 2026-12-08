@@ -39,7 +39,7 @@ link in `--context`.
 ## With the `mobileboost` command
 
 Check with `mobileboost --version`. If it is missing, use curl (below), or ask the user
-whether to install it with `npm install -g @mobileboost/cli` (needs Node 20 or newer).
+whether to install it with `npm install -g mobileboost` (needs Node 20 or newer).
 Every command prints JSON with a `nextStep`: follow it.
 
 ```bash
