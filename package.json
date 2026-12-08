@@ -1,0 +1,22 @@
+{
+  "name": "@mobileboost/cli",
+  "version": "0.1.0",
+  "description": "Have a MobileBoost test agent test your change on a real device, from a terminal or a coding agent.",
+  "type": "module",
+  "bin": {
+    "mobileboost": "bin/mobileboost.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skill"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}
