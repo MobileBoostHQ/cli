@@ -9,14 +9,36 @@
   "files": [
     "bin",
     "src",
-    "skill"
+    "skill",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "prepublishOnly": "node --test"
   },
-  "license": "UNLICENSED",
-  "private": true
+  "license": "MIT",
+  "author": "MobileBoost",
+  "homepage": "https://docs.mobileboost.io/pr-test-agent/cli",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MobileBoostHQ/cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MobileBoostHQ/cli/issues"
+  },
+  "keywords": [
+    "mobileboost",
+    "mobile",
+    "testing",
+    "ios",
+    "android",
+    "cli",
+    "coding-agent"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

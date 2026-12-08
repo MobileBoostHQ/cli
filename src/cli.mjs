@@ -4,7 +4,7 @@
 // MOBILEBOOST_API_KEY. Results are JSON on stdout, so a coding agent can read
 // them; anything meant for a person goes to stderr. No dependencies.
 
-import { readFile, stat, mkdir, writeFile } from 'node:fs/promises'
+import { lstat, readFile, stat, mkdir, writeFile } from 'node:fs/promises'
 import { openAsBlob } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -20,6 +20,8 @@ export const EXIT = {
   needsAnswer: 3,
   stillRunning: 4,
   noVerdict: 5,
+  /** MobileBoost could not be reached or something broke: it says nothing about the feature. */
+  error: 6,
 }
 
 /** The API holds one read this long at most. */
@@ -29,6 +31,16 @@ const DEFAULT_WAIT_TIMEOUT_SECONDS = 100
 const FINISHED = ['completed', 'incomplete', 'error', 'cancelled']
 /** How often a followed test is read again while a question nobody answers stays open. */
 const OPEN_QUESTION_PAUSE_MS = 10_000
+/** A read that comes back sooner than this without news was not held by the API. */
+const QUICK_READ_MS = 2_000
+const QUICK_READ_PAUSE_MS = 3_000
+/** How long a wait rides out a network error, a 429 or a 5xx before it gives up. */
+const RETRY_PAUSES_MS = [2_000, 5_000, 10_000, 20_000, 30_000, 30_000, 30_000, 30_000]
+/** A brief read from a file is text someone wrote, not a log or a binary. */
+const MAX_TEXT_FILE_BYTES = 100_000
+const STATUSES = ['queued', 'waiting_for_device', 'testing', 'waiting_for_answer', 'finishing']
+const VERDICTS = ['passed', 'failed', 'blocked', 'inconclusive']
+const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]']
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -39,6 +51,21 @@ class ApiError extends Error {
     super(detail)
     this.status = status
   }
+
+  /** Worth another try: the network, a rate limit, or a problem on the server's side. */
+  get transient() {
+    return this.status === 0 || this.status === 429 || this.status >= 500
+  }
+}
+
+/** Text from the API on its way to a terminal: without the characters that steer one. */
+function clean(text) {
+  return String(text ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+}
+
+/** A value from the API that is put into a command for an agent to run. */
+function safeId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : '<featureTestId>'
 }
 
 const HELP = `mobileboost - have a MobileBoost test agent test your change on a device
@@ -58,7 +85,8 @@ Usage:
 
 Start options:
   --description <text>     What changed, where it is in the app, what should happen.
-                           @file reads it from a file. Required.
+                           @file reads it from a file. Required. For a text that starts
+                           with - or @, write --description="- like this".
   --test-plan <text>       Steps or checks the test agent must cover. @file works.
   --context <text>         Accounts, data, the pull request. @file works.
   --title <text>           A short name for the feature.
@@ -66,12 +94,12 @@ Start options:
   --upload-id <id>         Test a build that is already on MobileBoost.
   --bundle-id <id>         Test the app already installed on your organisation's device.
   --platform ios|android
-  --minutes <n>            The test agent's time budget, 5 to 45.
+  --minutes <n>            The test agent's time budget, 5 to 45. Default 45.
   --physical | --virtual   Insist on a phone, or ask for an emulator or simulator.
   --device <model>         For example "Pixel 9". Needs --os-version.
   --os-version <version>   For example 15.0.
   --offline                Test with the app's network switched off (virtual devices).
-  --network-conditions <json>
+  --network-conditions <json>   Or @file with the JSON in it.
   --tunnel <name>          The MobileBoost Local tunnel the app reaches private hosts through.
   --launch-param <name=value>   Repeatable.
   --wait                   Wait for the result (see "wait").
@@ -84,25 +112,58 @@ Start options:
 
 Environment:
   MOBILEBOOST_API_KEY      A full-access API key (Settings > API Keys). Required.
-  MOBILEBOOST_API_URL      Default ${DEFAULT_API_URL}
+  MOBILEBOOST_API_URL      Default ${DEFAULT_API_URL}. Must be https.
 
-Output is JSON on stdout, with a "nextStep" that says what to do next.
+An answer that starts with - goes after "--": answer <id> <questionId> -- "-1 is right".
+
+Output is JSON on stdout. A test comes with a "nextStep" that says what to do next;
+an error is {"error": ...}.
 Exit codes: 0 passed or done, 1 the feature failed, 2 wrong usage or a refused
 request, 3 the test agent is waiting for an answer, 4 still running (call wait
-again), 5 ended without a pass or fail verdict.
+again), 5 ended without a pass or fail verdict, 6 MobileBoost could not be reached
+or something else went wrong: it says nothing about the feature, try again.
 `
 
 /** A value, or the contents of the file an "@path" names. */
 async function textArg(value) {
   if (typeof value !== 'string' || !value.startsWith('@')) return value
+  const file = value.slice(1)
+  let text
   try {
-    return (await readFile(value.slice(1), 'utf8')).trim()
-  } catch {
-    throw new UsageError(`Cannot read ${value.slice(1)}`)
+    if ((await stat(file)).size > MAX_TEXT_FILE_BYTES) {
+      throw new UsageError(`${file} is too large for a brief (over ${MAX_TEXT_FILE_BYTES} bytes)`)
+    }
+    text = await readFile(file, 'utf8')
+  } catch (error) {
+    if (error instanceof UsageError) throw error
+    throw new UsageError(
+      `Cannot read the file ${file}: a value that starts with @ names a file. ` +
+        'For a text that starts with @, write the option as --name="@text".',
+    )
   }
+  if (text.includes('\u0000')) throw new UsageError(`${file} is not a text file`)
+  return text.trim()
 }
 
-function client(env, fetchImpl) {
+/** Where requests go: https only, except to this machine. Never with credentials in it. */
+function apiBase(env) {
+  const given = (env.MOBILEBOOST_API_URL || '').trim() || DEFAULT_API_URL
+  let url
+  try {
+    url = new URL(given)
+  } catch {
+    throw new UsageError('MOBILEBOOST_API_URL is not a URL')
+  }
+  if (url.username || url.password) {
+    throw new UsageError('MOBILEBOOST_API_URL must not contain a user name or password')
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOCAL_HOSTS.includes(url.hostname))) {
+    throw new UsageError('MOBILEBOOST_API_URL must be https: the API key is sent to it')
+  }
+  return (url.origin + url.pathname).replace(/\/+$/, '')
+}
+
+function client(env, fetchImpl, io) {
   const key = (env.MOBILEBOOST_API_KEY || '').trim()
   if (!key) {
     throw new UsageError(
@@ -110,7 +171,15 @@ function client(env, fetchImpl) {
         'Settings > API Keys and export it in your shell. Never paste it into a chat.',
     )
   }
-  const base = (env.MOBILEBOOST_API_URL || DEFAULT_API_URL).replace(/\/+$/, '')
+  // Checked here, not by fetch: its complaint about a header quotes the header.
+  if (!/^[\x21-\x7e]+$/.test(key)) {
+    throw new UsageError(
+      'MOBILEBOOST_API_KEY contains a space, a line break or another character a key ' +
+        'cannot have. Copy it again from Settings > API Keys.',
+    )
+  }
+  const base = apiBase(env)
+  if (base !== DEFAULT_API_URL) io.err(`Using the API at ${base}`)
   return async function call(method, path, { json, form } = {}) {
     const headers = { Authorization: `Bearer ${key}` }
     let body
@@ -121,12 +190,15 @@ function client(env, fetchImpl) {
       body = form
     }
     let response
+    let text
     try {
-      response = await fetchImpl(base + path, { method, headers, body })
+      // The API never redirects: following one would hand the request to another host.
+      response = await fetchImpl(base + path, { method, headers, body, redirect: 'error' })
+      text = await response.text()
     } catch (error) {
-      throw new ApiError(0, `Could not reach ${base}: ${error.cause?.message || error.message}`)
+      const reason = String(error.cause?.message || error.message).split(key).join('***')
+      throw new ApiError(0, `Could not reach ${base}: ${reason}`)
     }
-    const text = await response.text()
     let data = null
     try {
       data = text ? JSON.parse(text) : null
@@ -140,14 +212,19 @@ function client(env, fetchImpl) {
         typeof detail === 'string' ? detail : validationText(detail),
       )
     }
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+      // A proxy's or a maintenance page answering 200 is not the API.
+      throw new ApiError(0, `${base} did not answer with JSON: is something in between?`)
+    }
     return data
   }
 }
 
 /** What to do with a test in this state, in this tool's own commands. */
 export function nextStep(view) {
-  const id = view.featureTestId
-  const { status, verdict } = view
+  const id = safeId(view.featureTestId)
+  const status = [...STATUSES, ...FINISHED].includes(view.status) ? view.status : 'in an unknown state'
+  const verdict = VERDICTS.includes(view.verdict) ? view.verdict : 'without a verdict'
   if (status === 'completed') {
     if (verdict === 'failed') {
       return (
@@ -159,8 +236,8 @@ export function nextStep(view) {
     }
     if (verdict === 'passed') {
       return (
-        'Finished: the feature PASSED. Tell your user, with the reportUrl and recordingUrl as ' +
-        'evidence (for example in the PR description).'
+        'Finished: the feature PASSED. Tell your user, with the reportUrl as evidence (for ' +
+        'example in the PR description).'
       )
     }
     if (view.questions && view.questions.length > 0) {
@@ -221,17 +298,23 @@ function withNextStep(view) {
 }
 
 async function uploadBuild(call, file, platform) {
-  let size
+  let stats
   try {
-    size = (await stat(file)).size
+    stats = await stat(file)
   } catch {
     throw new UsageError(`Cannot read the build file ${file}`)
   }
+  if (stats.isDirectory()) {
+    throw new UsageError(`${file} is a folder: zip it first (an iOS .app goes into a .zip)`)
+  }
+  if (!stats.isFile() || stats.size === 0) throw new UsageError(`${file} is empty or not a file`)
   const form = new FormData()
   form.append('build', await openAsBlob(file), basename(file))
   if (platform) form.append('platform', platform)
   const uploaded = await call('POST', '/feature-tests/builds', { form })
-  return { ...uploaded, sizeBytes: size }
+  // Without it a start would quietly test the organisation's newest build instead.
+  if (!uploaded.uploadId) throw new ApiError(0, 'The upload was accepted without an uploadId')
+  return { ...uploaded, sizeBytes: stats.size }
 }
 
 function parsePlatform(value) {
@@ -246,8 +329,8 @@ function parsePlatform(value) {
 function parseMinutes(value) {
   if (value === undefined) return undefined
   const minutes = Number(value)
-  if (!Number.isInteger(minutes) || minutes <= 0) {
-    throw new UsageError('--minutes must be a whole number')
+  if (!Number.isInteger(minutes) || minutes < 5 || minutes > 45) {
+    throw new UsageError('--minutes must be a whole number from 5 to 45')
   }
   return minutes
 }
@@ -323,18 +406,44 @@ function parseTimeout(value) {
   return seconds
 }
 
+function pauseOf(io) {
+  return io.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+}
+
+/**
+ * One read of a running test, held by the API for up to `hold` seconds. A network error,
+ * a 429 or a 5xx is tried again for a few minutes: the test goes on meanwhile, and a
+ * 45 minute wait must not end on one bad moment. An error that stays carries the id, so
+ * whoever reads the output can pick the test up again.
+ */
+async function readTest(call, id, hold, io) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await call('GET', `/feature-tests/${encodeURIComponent(id)}?waitSeconds=${hold}`)
+    } catch (error) {
+      if (!(error instanceof ApiError)) throw error
+      if (!error.transient || attempt >= RETRY_PAUSES_MS.length) {
+        error.featureTestId = id
+        throw error
+      }
+      io.err(`${clean(error.message)}. Trying again...`)
+      await pauseOf(io)(RETRY_PAUSES_MS[attempt])
+    }
+  }
+}
+
 /** Read the test until it is finished, asks a question, or the time is up. */
-async function waitFor(call, id, timeoutSeconds, now = Date.now) {
+async function waitFor(call, id, timeoutSeconds, io, now = Date.now) {
   const deadline = now() + timeoutSeconds * 1000
   for (;;) {
     const left = Math.max(0, Math.floor((deadline - now()) / 1000))
     const hold = Math.min(MAX_WAIT_SECONDS, left)
-    const view = await call(
-      'GET',
-      `/feature-tests/${encodeURIComponent(id)}?waitSeconds=${hold}`,
-    )
+    const asked = now()
+    const view = await readTest(call, id, hold, io)
     if (FINISHED.includes(view.status) || view.status === 'waiting_for_answer') return view
     if (now() >= deadline || hold === 0) return view
+    // Something in between answered instead of holding the read: do not hammer the API.
+    if (now() - asked < QUICK_READ_MS) await pauseOf(io)(QUICK_READ_PAUSE_MS)
   }
 }
 
@@ -344,44 +453,49 @@ async function waitFor(call, id, timeoutSeconds, now = Date.now) {
  * test is handed back (exit 3) for the caller to answer, unless questions are skipped, in
  * which case the test agent goes on without the answer and the question lands in the report.
  */
-async function follow(call, id, io, skipQuestions) {
-  const sleep = io.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+async function follow(call, id, io, skipQuestions, now = Date.now) {
+  const sleep = pauseOf(io)
   const passedOver = new Set()
   let said = ''
   for (;;) {
-    const view = await call(
-      'GET',
-      `/feature-tests/${encodeURIComponent(id)}?waitSeconds=${MAX_WAIT_SECONDS}`,
-    )
+    const asked = now()
+    const view = await readTest(call, id, MAX_WAIT_SECONDS, io)
     const progress = view.progress || {}
     const line =
-      `${view.status}` +
-      (view.device ? ` on ${view.device}` : '') +
+      clean(view.status) +
+      (view.device ? ` on ${clean(view.device)}` : '') +
       (progress.checksRecorded || progress.bugsReported
         ? `: ${progress.checksRecorded || 0} checks, ${progress.bugsReported || 0} bugs so far`
         : '')
     if (line !== said) io.err(line)
     said = line
     if (FINISHED.includes(view.status)) return view
-    if (view.status !== 'waiting_for_answer') continue
+    if (view.status !== 'waiting_for_answer') {
+      if (now() - asked < QUICK_READ_MS) await sleep(QUICK_READ_PAUSE_MS)
+      continue
+    }
     const open = (view.openQuestions || []).filter((q) => !passedOver.has(q.questionId))
     if (!skipQuestions && !io.ask) return view
     for (const question of open) {
+      // Asked once: whatever comes of it, the same question is not put again.
+      passedOver.add(question.questionId)
       if (skipQuestions) {
-        io.err(`Not answering ${question.questionId}: ${question.question}`)
-        passedOver.add(question.questionId)
+        io.err(`Not answering ${clean(question.questionId)}: ${clean(question.question)}`)
         continue
       }
-      io.err(`\nThe test agent asks (${question.questionId}): ${question.question}`)
-      if (question.reason) io.err(`Why: ${question.reason}`)
-      const answer = (await io.ask('Your answer (empty to skip): ')).trim()
-      if (!answer) {
-        passedOver.add(question.questionId)
-        continue
+      io.err(`\nThe test agent asks (${clean(question.questionId)}): ${clean(question.question)}`)
+      if (question.reason) io.err(`Why: ${clean(question.reason)}`)
+      const answer = ((await io.ask('Your answer (empty to skip): ')) || '').trim()
+      if (!answer) continue
+      try {
+        await call('POST', `/feature-tests/${encodeURIComponent(id)}/answers`, {
+          json: { questionId: question.questionId, answer },
+        })
+      } catch (error) {
+        // Answered elsewhere meanwhile, or no longer open: the test itself goes on.
+        if (!(error instanceof ApiError)) throw error
+        io.err(`The answer was not taken: ${clean(error.message)}`)
       }
-      await call('POST', `/feature-tests/${encodeURIComponent(id)}/answers`, {
-        json: { questionId: question.questionId, answer },
-      })
     }
     // Nothing left to answer here: the test agent moves on by itself, so look again later.
     if (open.length === 0) await sleep(OPEN_QUESTION_PAUSE_MS)
@@ -389,14 +503,36 @@ async function follow(call, id, io, skipQuestions) {
 }
 
 /** After a start or a retry: hand the test back at once, wait a while, or stay to the end. */
-async function afterStart(call, started, values, io) {
+async function afterStart(call, started, values, timeoutSeconds, io) {
   if (values.follow) {
-    io.err(`Started ${started.featureTestId}: ${started.reportUrl}`)
+    io.err(`Started ${clean(started.featureTestId)}: ${clean(started.reportUrl)}`)
     return follow(call, started.featureTestId, io, values['skip-questions'])
   }
   if (!values.wait) return null
-  io.err(`Started ${started.featureTestId}. Waiting...`)
-  return waitFor(call, started.featureTestId, parseTimeout(values.timeout))
+  io.err(`Started ${clean(started.featureTestId)}. Waiting...`)
+  return waitFor(call, started.featureTestId, timeoutSeconds, io)
+}
+
+/** --network-conditions: a JSON object, given as text or as @file. */
+async function networkConditions(values) {
+  if (values['network-conditions'] === undefined) {
+    return values.offline ? { offline: true } : undefined
+  }
+  if (values.offline) throw new UsageError('Pass --offline or --network-conditions, not both')
+  let parsed
+  try {
+    parsed = JSON.parse(await textArg(values['network-conditions']))
+  } catch (error) {
+    if (error instanceof UsageError) throw error
+    parsed = null
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new UsageError(
+      '--network-conditions must be a JSON object, for example \'{"offline": true}\'. ' +
+        'In PowerShell put it in a file and pass @file.',
+    )
+  }
+  return parsed
 }
 
 async function briefFields(values, platform) {
@@ -417,6 +553,8 @@ async function briefFields(values, platform) {
 
 async function start(call, args, io) {
   const { values } = parse(args, START_OPTIONS)
+  // Everything is checked before the first request: an error after the start loses the test.
+  const timeoutSeconds = parseTimeout(values.timeout)
   const platform = parsePlatform(values.platform)
   const body = await briefFields(values, platform)
   if (!body.description) {
@@ -439,15 +577,8 @@ async function start(call, args, io) {
   if (values.virtual) body.usePhysicalDevice = false
   if (values.device) body.device = { device: values.device, osVersion: values['os-version'] }
   if (values.tunnel) body.tunnelName = values.tunnel
-  if (values['network-conditions']) {
-    try {
-      body.networkConditions = JSON.parse(values['network-conditions'])
-    } catch {
-      throw new UsageError('--network-conditions must be JSON, for example \'{"offline": true}\'')
-    }
-  } else if (values.offline) {
-    body.networkConditions = { offline: true }
-  }
+  const conditions = await networkConditions(values)
+  if (conditions) body.networkConditions = conditions
   if (values.build) {
     io.err(`Uploading ${basename(values.build)}...`)
     body.uploadId = (await uploadBuild(call, values.build, platform)).uploadId
@@ -455,7 +586,7 @@ async function start(call, args, io) {
     body.uploadId = values['upload-id']
   }
   const started = await call('POST', '/feature-tests', { json: body })
-  const view = await afterStart(call, started, values, io)
+  const view = await afterStart(call, started, values, timeoutSeconds, io)
   if (!view) return { view: withNextStep(started), code: EXIT.ok }
   return { view: withNextStep(view), code: exitCodeFor(view) }
 }
@@ -466,6 +597,7 @@ async function retry(call, args, io) {
   if (values.build && values['upload-id']) {
     throw new UsageError('Pass one of --build or --upload-id')
   }
+  const timeoutSeconds = parseTimeout(values.timeout)
   const platform = parsePlatform(values.platform)
   const body = await briefFields(values, platform)
   if (values.build) {
@@ -477,7 +609,7 @@ async function retry(call, args, io) {
   const started = await call('POST', `/feature-tests/${encodeURIComponent(id)}/retry`, {
     json: body,
   })
-  const view = await afterStart(call, started, values, io)
+  const view = await afterStart(call, started, values, timeoutSeconds, io)
   if (!view) return { view: withNextStep(started), code: EXIT.ok }
   return { view: withNextStep({ ...view, retryOf: started.retryOf }), code: exitCodeFor(view) }
 }
@@ -499,7 +631,7 @@ async function featureTest(call, [command, ...args], io) {
       )
       const view = values.follow
         ? await follow(call, positionals[0], io, values['skip-questions'])
-        : await waitFor(call, positionals[0], parseTimeout(values.timeout))
+        : await waitFor(call, positionals[0], parseTimeout(values.timeout), io)
       return { view: withNextStep(view), code: exitCodeFor(view) }
     }
     case 'status': {
@@ -512,7 +644,7 @@ async function featureTest(call, [command, ...args], io) {
       const { positionals } = parse(args, {}, 3)
       const [id, questionId, answer] = positionals
       const view = await call('POST', `/feature-tests/${encodeURIComponent(id)}/answers`, {
-        json: { questionId, answer: await textArg(answer) },
+        json: { questionId, answer },
       })
       return { view: withNextStep(view), code: EXIT.ok }
     }
@@ -569,7 +701,7 @@ function validationText(detail) {
 export async function run(argv, env, io, fetchImpl = fetch) {
   const [group, ...rest] = argv
   try {
-    if (!group || group === '--help' || group === '-h' || group === 'help') {
+    if (!group || group === 'help' || argv.includes('--help') || argv.includes('-h')) {
       io.out(HELP)
       return EXIT.ok
     }
@@ -585,38 +717,76 @@ export async function run(argv, env, io, fetchImpl = fetch) {
     }
     if (group === 'skill') {
       if (rest[0] !== 'install') throw new UsageError('Usage: mobileboost skill install [--dir <folder>]')
-      const { values } = parse(rest.slice(1), { dir: { type: 'string' } })
+      const { values } = parse(rest.slice(1), {
+        dir: { type: 'string' },
+        force: { type: 'boolean' },
+      })
       const folder = join(values.dir || join('.claude', 'skills'), 'mobileboost-feature-test')
-      await mkdir(folder, { recursive: true })
       const target = join(folder, 'SKILL.md')
-      await writeFile(target, await skillText())
-      io.out(JSON.stringify({ installed: target }, null, 2))
+      const skill = await skillText()
+      let existing = null
+      try {
+        if ((await lstat(target)).isSymbolicLink()) {
+          throw new UsageError(`${target} is a link: not writing through it`)
+        }
+        existing = await readFile(target, 'utf8')
+      } catch (error) {
+        if (error instanceof UsageError) throw error
+      }
+      if (existing !== null && existing !== skill && !values.force) {
+        throw new UsageError(`${target} exists and differs: pass --force to replace it`)
+      }
+      try {
+        await mkdir(folder, { recursive: true })
+        await writeFile(target, skill)
+      } catch (error) {
+        throw new UsageError(`Cannot write ${target}: ${error.code || error.message}`)
+      }
+      io.out(JSON.stringify({ installed: target, replaced: existing !== null && existing !== skill }, null, 2))
       return EXIT.ok
     }
     if (group === 'build') {
       if (rest[0] !== 'upload') throw new UsageError('Usage: mobileboost build upload <file> [--platform ios|android]')
       const { values, positionals } = parse(rest.slice(1), { platform: { type: 'string' } }, 1)
-      const call = client(env, fetchImpl)
+      const call = client(env, fetchImpl, io)
       const uploaded = await uploadBuild(call, positionals[0], parsePlatform(values.platform))
       io.out(JSON.stringify(uploaded, null, 2))
       return EXIT.ok
     }
     if (group === 'feature-test') {
-      const { view, code } = await featureTest(client(env, fetchImpl), rest, io)
+      const { view, code } = await featureTest(client(env, fetchImpl, io), rest, io)
       io.out(JSON.stringify(view, null, 2))
       return code
     }
     throw new UsageError(`Unknown command '${group}'. Run mobileboost --help.`)
   } catch (error) {
+    const said = { error: String(error?.message || error), status: null }
     if (error instanceof UsageError) {
-      io.err(error.message)
+      io.out(JSON.stringify(said, null, 2))
+      io.err(said.error)
       return EXIT.usage
     }
-    if (error instanceof ApiError) {
-      io.out(JSON.stringify({ error: error.message, status: error.status || null }, null, 2))
-      io.err(error.status ? `MobileBoost refused the request (${error.status}): ${error.message}` : error.message)
-      return EXIT.usage
+    if (!(error instanceof ApiError)) {
+      // A bug here or something odd on the way: never to be read as "the feature failed".
+      io.out(JSON.stringify(said, null, 2))
+      io.err(`Unexpected error: ${clean(said.error)}`)
+      return EXIT.error
     }
-    throw error
+    said.status = error.status || null
+    if (error.featureTestId) {
+      // The test was started and is most likely still going: say how to get back to it.
+      const id = safeId(error.featureTestId)
+      said.featureTestId = error.featureTestId
+      said.nextStep =
+        'The test is probably still running: only reading it failed. Do not start another ' +
+        `one. Run \`mobileboost feature-test wait ${id} --follow\` in a minute.`
+    }
+    io.out(JSON.stringify(said, null, 2))
+    io.err(
+      error.transient
+        ? `MobileBoost did not answer${error.status ? ` (${error.status})` : ''}: ${clean(said.error)}`
+        : `MobileBoost refused the request (${error.status}): ${clean(said.error)}`,
+    )
+    return error.transient ? EXIT.error : EXIT.usage
   }
 }

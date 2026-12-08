@@ -9,13 +9,22 @@ const io = {
 }
 // Only a person at a terminal can be asked the test agent's questions.
 if (process.stdin.isTTY && process.stderr.isTTY) {
-  io.ask = async (prompt) => {
-    const lines = createInterface({ input: process.stdin, output: process.stderr })
-    try {
-      return await lines.question(prompt)
-    } finally {
-      lines.close()
-    }
-  }
+  io.ask = (prompt) =>
+    new Promise((resolve) => {
+      const lines = createInterface({ input: process.stdin, output: process.stderr })
+      let answered = false
+      // Ctrl+D ends the input without an answer: that skips the question.
+      lines.once('close', () => {
+        if (!answered) resolve('')
+      })
+      lines.question(prompt).then(
+        (answer) => {
+          answered = true
+          lines.close()
+          resolve(answer)
+        },
+        () => resolve(''),
+      )
+    })
 }
 process.exitCode = await run(process.argv.slice(2), process.env, io)
