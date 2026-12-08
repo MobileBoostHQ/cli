@@ -96,5 +96,6 @@ minute.
   `feature` are in your change; `outside` and `environment` are worth reporting to the
   user, not fixing as part of it.
 - `checks`: everything the test agent verified, each with its result.
-- `reportUrl`: the report page. Put the verdict and this link in the PR description.
+- `reportUrl`: the report page. Give the user the verdict and this link, and put them in
+  the pull request description when there is one.
   `recordingUrl` and the screenshot links expire after an hour; the report page does not.
