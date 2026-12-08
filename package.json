@@ -1,6 +1,6 @@
 {
   "name": "mobileboost",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Have a MobileBoost test agent test your change on a real device, from a terminal or a coding agent.",
   "type": "module",
   "bin": {
@@ -21,13 +21,9 @@
   },
   "license": "MIT",
   "author": "MobileBoost",
-  "homepage": "https://docs.mobileboost.io/pr-test-agent/cli",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/MobileBoostHQ/cli.git"
-  },
+  "homepage": "https://docs.mobileboost.io/engineer-tooling/feature-testing-cli",
   "bugs": {
-    "url": "https://github.com/MobileBoostHQ/cli/issues"
+    "email": "support@mobileboost.io"
   },
   "keywords": [
     "mobileboost",
