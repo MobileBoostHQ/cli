@@ -4,7 +4,7 @@ Have a MobileBoost test agent test your change on a real device, from a terminal
 coding agent. A thin client for the `/feature-tests` REST API: plain Node, no dependencies.
 
 ```bash
-export MOBILEBOOST_API_KEY=mb_live_...   # Settings > API Keys, a full-access key
+export MOBILEBOOST_API_KEY=mb_live_...   # a full-access key: platform.mobileboost.io/settings/api-keys
 
 mobileboost feature-test run --build app-debug.apk \
   --description "Kit search ignores case. On the Kits tab, typing drill finds Drill."
@@ -41,8 +41,10 @@ set `NODE_USE_ENV_PROXY=1` next to it.
 The skill starts a test when you ask for one, or when your repository's own instructions
 say a change needs one: every test counts against your organisation's monthly allowance.
 
-The skill is in `skill/`: `SKILL.md`, and `references/rest-api.md` with the same calls
-for `curl`, which an agent reads only when the command cannot be installed.
+The skill is in `skill/`: `SKILL.md`, `references/tunnels.md` on MobileBoost Local
+tunnels for a backend only your network reaches, and `references/rest-api.md` with the
+same calls for `curl`. An agent reads a reference only when it needs it.
+`mobileboost agent-instructions` prints all three, for agents that cannot use skills.
 
 ## Development
 

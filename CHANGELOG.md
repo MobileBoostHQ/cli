@@ -10,6 +10,11 @@
   instructions say a change needs one. After a failed test it retries once, then asks.
 - The `curl` calls moved to `references/rest-api.md` in the skill, read only when the
   command cannot be installed.
+- New: `references/tunnels.md` in the skill says how to install, start and stop a
+  MobileBoost Local tunnel (`mb-local`), with the guide's link. `agent-instructions` prints
+  the reference files after the instructions, for agents without the skill.
+- Where to create an API key is a link (https://platform.mobileboost.io/settings/api-keys)
+  in the skill, the help, the error for a missing key and the `AGENTS.md` section.
 - New: `agent-instructions install` adds a short section to `AGENTS.md` that points
   agents at `mobileboost agent-instructions`, and updates it in place when run again.
 

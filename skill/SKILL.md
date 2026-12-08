@@ -18,7 +18,8 @@ otherwise: every test counts against the organisation's monthly allowance.
 
 - The API key is in `$MOBILEBOOST_API_KEY`. Never print it, never put it in a file, never
   ask the user to paste it into the chat. If it is not set, stop and ask the user to
-  export it (web app, **Settings > API Keys**, a full-access key).
+  create a full-access key at https://platform.mobileboost.io/settings/api-keys and
+  export it in their shell themselves.
 - Never guess how the app should behave. When the test agent asks a question, answer from
   the code or the pull request, or ask the user.
 - Name test accounts by their MobileBoost environment variables (for example `TEST_EMAIL`
@@ -30,8 +31,10 @@ otherwise: every test counts against the organisation's monthly allowance.
 - `@file` reads a file into a brief. Only pass files you wrote for this brief, never
   configuration or credential files.
 - If the app's backend is only reachable from the user's machine or network (localhost, a
-  staging API behind a VPN), stop and ask the user: the test needs a MobileBoost Local
-  tunnel, and without one it would test the public backend instead of the change.
+  staging API behind a VPN), the test needs a MobileBoost Local tunnel, or it would test
+  the public backend instead of the change. Set one up as `references/tunnels.md`
+  describes (guide: https://docs.mobileboost.io/test-agent/local-testing), and ask the
+  user before you install anything.
 - After a failed test, fix the bugs and retry once. Ask the user before any further retry.
 
 ## The brief
