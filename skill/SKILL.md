@@ -1,6 +1,6 @@
 ---
 name: mobileboost-feature-test
-description: Test a mobile app change on a real MobileBoost device before calling it done. Use after building or changing a feature users can see in an iOS or Android app, when asked to "test this on MobileBoost", "run a feature test", "verify this on a device" or "test PR #123", and when a MobileBoost feature test failed and needs a fix and a retry.
+description: Tests an iOS or Android app change on a MobileBoost device and reports the verdict. Use when asked to test a change on MobileBoost or on a device, or to run or retry a feature test, or when the repository's instructions require one.
 ---
 
 # Testing app changes with MobileBoost
@@ -10,7 +10,9 @@ build, follows your brief and reports a verdict with bugs, screenshots and a rec
 MobileBoost receives the build and what you write for the test (the brief, the test plan,
 the context, your answers), not the repository.
 
-A change users can see is not done until a MobileBoost feature test passes on it.
+Start a feature test when the user asks for one, or when this repository's own
+instructions (CLAUDE.md, AGENTS.md) say a change needs one. Do not start one on your own
+otherwise: every test counts against the organisation's monthly allowance.
 
 ## Rules
 
@@ -30,7 +32,7 @@ A change users can see is not done until a MobileBoost feature test passes on it
 - If the app's backend is only reachable from the user's machine or network (localhost, a
   staging API behind a VPN), stop and ask the user: the test needs a MobileBoost Local
   tunnel, and without one it would test the public backend instead of the change.
-- Retry a failed test at most 3 times, then report to the user.
+- After a failed test, fix the bugs and retry once. Ask the user before any further retry.
 
 ## The brief
 
@@ -45,8 +47,9 @@ link in `--context`.
 
 ## With the `mobileboost` command
 
-Check with `mobileboost --version`. If it is missing, use curl (below), or ask the user
-whether to install it with `npm install -g mobileboost` (needs Node 20 or newer).
+Check with `mobileboost --version`. If it is missing, use the REST API (see the end of
+this file), or ask the user whether to install it with `npm install -g mobileboost`
+(needs Node 20 or newer).
 Every command prints JSON, and a test comes with a `nextStep` that says what to do next.
 
 ```bash
@@ -84,28 +87,6 @@ Other commands: `feature-test status <id>`, `feature-test cancel <id>`,
 `--minutes`, `--physical`, `--virtual`, `--device` with `--os-version`, `--offline`,
 `--tunnel` and `--launch-param name=value`. `mobileboost --help` lists them all.
 
-## With curl
-
-The same calls over HTTPS, at `https://api.mobileboost.io`, each with
-`-H "Authorization: Bearer $MOBILEBOOST_API_KEY"`:
-
-| Step | Call |
-|---|---|
-| Upload the build | `POST /feature-tests/builds`, multipart: `-F "build=@app-debug.apk"`. Returns `uploadId`. |
-| Start | `POST /feature-tests`, JSON: `description`, `testPlan`, `context`, `uploadId`, and optionally `platform` (`ios` or `android`), `minutes` (5 to 45), `usePhysicalDevice` (`false` for a virtual device, `true` for a phone), `tunnelName`. Returns `featureTestId` and `reportUrl`. |
-| Wait | `GET /feature-tests/{id}?waitSeconds=40`, again and again until `status` is `completed`, `incomplete`, `error` or `cancelled`. |
-| Answer | When `status` is `waiting_for_answer`: `POST /feature-tests/{id}/answers`, JSON: `questionId` (from `openQuestions`) and `answer`. |
-| Retry | `POST /feature-tests/{id}/retry`, JSON: `uploadId` of the new build. Returns a new `featureTestId`. |
-| Cancel | `POST /feature-tests/{id}/cancel` |
-
-Send only the fields named here or in the reference: a field the API does not know is
-refused with 422, not ignored. Every endpoint and field is listed at
-https://docs.mobileboost.io/api/feature-tests.
-
-An error answers with a JSON `detail` that says what went wrong: 400 a refused request,
-401 the key, 404 no such test or build, 422 a wrong or unknown field, 429 an organisation
-limit, 502 try again in a minute.
-
 ## Reading the result
 
 - `verdict`: `passed`, `failed`, `blocked` (the test agent could not get to the feature) or
@@ -118,3 +99,8 @@ limit, 502 try again in a minute.
   the pull request description when there is one.
   `recordingUrl` and the screenshot links expire after an hour, so do not put them in a
   pull request; the report page does not expire.
+
+## Without the command
+
+The REST API takes the same calls with curl: see `references/rest-api.md` next to this
+file, or https://docs.mobileboost.io/engineer-tooling/feature-testing-rest-api.

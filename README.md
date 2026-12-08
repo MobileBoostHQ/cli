@@ -26,13 +26,23 @@ set `NODE_USE_ENV_PROXY=1` next to it.
 
 ## For coding agents
 
-- `mobileboost skill install` writes the skill to `.claude/skills/mobileboost-feature-test/`.
-  It leaves an edited skill alone unless you pass `--force`.
-- `mobileboost agent-instructions >> AGENTS.md` adds the same instructions for agents
-  without skills.
+- `mobileboost skill install` writes the Claude Code skill for you alone, to
+  `~/.claude/skills/mobileboost-feature-test/`. Try it there first.
+- `mobileboost skill install --project` writes it to `.claude/skills/` at the top of the
+  current repository, for everyone who works in it once you commit it. Do that in a pull
+  request your team reviews.
+- An edited skill, or one an older version wrote, is kept unless you pass `--force`. The
+  installed `SKILL.md` says which version wrote it.
+- `mobileboost agent-instructions install` adds a short section to `AGENTS.md` (or
+  `--file CLAUDE.md`) that tells agents without skills to run `mobileboost
+  agent-instructions` when they need it. The full instructions stay out of the file, so
+  they do not take up room in every session. Running it again updates the section.
 
-The skill is in `skill/SKILL.md`. It also covers the same calls with `curl`, for a machine
-where the command cannot be installed.
+The skill starts a test when you ask for one, or when your repository's own instructions
+say a change needs one: every test counts against your organisation's monthly allowance.
+
+The skill is in `skill/`: `SKILL.md`, and `references/rest-api.md` with the same calls
+for `curl`, which an agent reads only when the command cannot be installed.
 
 ## Development
 
@@ -43,5 +53,6 @@ command at another backend: it must be https, or on this machine.
 
 The API key is read from `MOBILEBOOST_API_KEY`, sent only as a header to the API, and never
 printed. The command sends what you pass it (the build, the brief, your answers) and
-nothing else from your machine. Report a vulnerability through
-https://github.com/MobileBoostHQ/cli/security/advisories/new.
+nothing else from your machine. The package has no dependencies and no install scripts;
+`npm pack mobileboost` downloads exactly what `npm install` runs, to read it first. Report
+a vulnerability to support@mobileboost.io.

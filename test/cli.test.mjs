@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, beforeEach, test } from 'node:test'
 
-import { EXIT, exitCodeFor, instructionsFrom, nextStep, run } from '../src/cli.mjs'
+import { EXIT, exitCodeFor, instructionsFrom, nextStep, run, stampedVersion } from '../src/cli.mjs'
+
+const VERSION = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version
 
 // A stand-in for the API: it records each request and answers from a queue.
 let server
@@ -520,10 +522,14 @@ test('the skill is shipped, installable and printable as plain instructions', as
   const skill = await readFile(installed.json.installed, 'utf8')
   assert.match(skill, /^---\nname: mobileboost-feature-test\n/)
   assert.doesNotMatch(skill, /—/)
+  assert.equal(stampedVersion(skill), VERSION)
+  const reference = await readFile(join(folder, 'mobileboost-feature-test', 'references', 'rest-api.md'), 'utf8')
+  assert.match(reference, /POST \/feature-tests\/builds/)
   const printed = await cli(['agent-instructions'])
   assert.equal(printed.code, EXIT.ok)
   assert.match(printed.stdout, /^# Testing app changes with MobileBoost/)
-  assert.equal(printed.stdout, instructionsFrom(skill).trimEnd())
+  assert.doesNotMatch(printed.stdout, /Written by mobileboost/)
+  assert.equal(printed.stdout, instructionsFrom(await readFile(new URL('../skill/SKILL.md', import.meta.url), 'utf8')).trimEnd())
   assert.equal(requests.length, 0)
 })
 
@@ -535,5 +541,101 @@ test('help lists every command and an unknown one is refused', async () => {
   }
   assert.equal((await cli(['deploy'])).code, EXIT.usage)
   assert.equal((await cli(['feature-test', 'explode'])).code, EXIT.usage)
-  assert.equal((await cli(['--version'])).stdout, '1.0.0')
+  assert.equal((await cli(['--version'])).stdout, VERSION)
+})
+
+test('the skill leaves the decision to test to the user and stays small', async () => {
+  const skill = await readFile(new URL('../skill/SKILL.md', import.meta.url), 'utf8')
+  const description = /^description: (.*)$/m.exec(skill)[1]
+  // Claude Code shows about the first 250 characters in its list of skills.
+  assert.ok(description.length <= 250)
+  assert.ok(skill.split('\n').length < 500)
+  assert.doesNotMatch(skill, /not done until/)
+  assert.match(skill, /when the user asks for one/)
+  assert.doesNotMatch(skill, /at most 3 times/)
+  // The curl calls live in a reference file, loaded only when the command is missing.
+  assert.doesNotMatch(skill, /POST \/feature-tests\/builds/)
+  assert.match(skill, /references\/rest-api\.md/)
+})
+
+test('skill install writes for the user alone unless asked for the project', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'mb-home-'))
+  const repo = await mkdtemp(join(tmpdir(), 'mb-repo-'))
+  await mkdir(join(repo, '.git'))
+  await mkdir(join(repo, 'app', 'src'), { recursive: true })
+  const cwd = join(repo, 'app', 'src')
+
+  const user = await cli(['skill', 'install'], { HOME: home }, { cwd })
+  assert.equal(user.code, EXIT.ok)
+  assert.equal(user.json.scope, 'user')
+  assert.equal(user.json.installed, join(home, '.claude', 'skills', 'mobileboost-feature-test', 'SKILL.md'))
+  assert.match(await readFile(user.json.installed, 'utf8'), /skill install --force -->/)
+
+  const project = await cli(['skill', 'install', '--project'], { HOME: home }, { cwd })
+  assert.equal(project.json.scope, 'project')
+  assert.equal(project.json.installed, join(repo, '.claude', 'skills', 'mobileboost-feature-test', 'SKILL.md'))
+  assert.match(await readFile(project.json.installed, 'utf8'), /skill install --project --force -->/)
+
+  assert.equal((await cli(['skill', 'install', '--project', '--dir', home])).code, EXIT.usage)
+})
+
+test('skill install says which version wrote the skill it would replace', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mb-cli-'))
+  const first = await cli(['skill', 'install', '--dir', dir])
+  const again = await cli(['skill', 'install', '--dir', dir])
+  assert.equal(again.json.replaced, false)
+  assert.equal(again.json.previousVersion, undefined)
+  const older = (await readFile(first.json.installed, 'utf8')).replace(`mobileboost ${VERSION}.`, 'mobileboost 0.9.0.')
+  await writeFile(first.json.installed, older)
+  const refused = await cli(['skill', 'install', '--dir', dir])
+  assert.equal(refused.code, EXIT.usage)
+  assert.match(refused.json.error, new RegExp(`written by mobileboost 0\\.9\\.0, this is ${VERSION.replace(/\./g, '\\.')}`))
+  const forced = await cli(['skill', 'install', '--dir', dir, '--force'])
+  assert.equal(forced.json.replaced, true)
+  assert.equal(forced.json.previousVersion, '0.9.0')
+})
+
+test('skill install does not write through a linked folder', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mb-cli-'))
+  const elsewhere = await mkdtemp(join(tmpdir(), 'mb-elsewhere-'))
+  await symlink(elsewhere, join(dir, 'mobileboost-feature-test'))
+  const result = await cli(['skill', 'install', '--dir', dir])
+  assert.equal(result.code, EXIT.usage)
+  assert.match(result.json.error, /is a link/)
+})
+
+test('agent-instructions install adds one short pointer and updates it in place', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'mb-repo-'))
+  await mkdir(join(repo, '.git'))
+  await mkdir(join(repo, 'ios'))
+  const cwd = join(repo, 'ios')
+  const file = join(repo, 'AGENTS.md')
+
+  const created = await cli(['agent-instructions', 'install'], {}, { cwd })
+  assert.deepEqual(created.json, { file, action: 'created' })
+  const pointer = await readFile(file, 'utf8')
+  assert.ok(pointer.split('\n').length <= 10)
+  assert.match(pointer, /run `mobileboost agent-instructions`/)
+  assert.match(pointer, new RegExp(`written by mobileboost ${VERSION.replace(/\./g, '\\.')}`))
+
+  assert.equal((await cli(['agent-instructions', 'install'], {}, { cwd })).json.action, 'unchanged')
+
+  await writeFile(file, '# Our rules\n\nKeep it tidy.\n\n' + pointer.replace(VERSION, '0.9.0') + '\n## More rules\n')
+  const updated = await cli(['agent-instructions', 'install'], {}, { cwd })
+  assert.equal(updated.json.action, 'updated')
+  const text = await readFile(file, 'utf8')
+  assert.equal(text.split('<!-- mobileboost:start').length, 2)
+  assert.match(text, /^# Our rules\n\nKeep it tidy\.\n\n<!-- mobileboost:start/)
+  assert.match(text, /<!-- mobileboost:end -->\n\n## More rules\n$/)
+  assert.doesNotMatch(text, /0\.9\.0/)
+
+  const other = join(repo, 'CLAUDE.md')
+  await writeFile(other, '# Notes')
+  const added = await cli(['agent-instructions', 'install', '--file', other], {}, { cwd })
+  assert.equal(added.json.action, 'added')
+  assert.match(await readFile(other, 'utf8'), /^# Notes\n\n<!-- mobileboost:start/)
+
+  await writeFile(other, '<!-- mobileboost:start half a block\n')
+  assert.equal((await cli(['agent-instructions', 'install', '--file', other], {}, { cwd })).code, EXIT.usage)
+  assert.equal(requests.length, 0)
 })
