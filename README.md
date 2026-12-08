@@ -6,10 +6,14 @@ coding agent. A thin client for the `/feature-tests` REST API: plain Node, no de
 ```bash
 export MOBILEBOOST_API_KEY=mb_live_...   # Settings > API Keys, a full-access key
 
-mobileboost feature-test start --build app-debug.apk \
+mobileboost feature-test run --build app-debug.apk \
   --description "Kit search ignores case. On the Kits tab, typing drill finds Drill."
-mobileboost feature-test wait <featureTestId>
 ```
+
+`run` starts the test and stays with it to the verdict. It prints progress, and when the
+test agent has a question it asks you on the terminal. `feature-test start` and
+`feature-test wait` do the same in separate steps, for a shell that cannot hold a command
+for the length of a test.
 
 Every command prints JSON with a `nextStep`. `mobileboost --help` lists the commands,
 options and exit codes.

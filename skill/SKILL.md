@@ -43,28 +43,31 @@ whether to install it with `npm install -g mobileboost` (needs Node 20 or newer)
 Every command prints JSON with a `nextStep`: follow it.
 
 ```bash
-# 1. Build the app, then start a test on that build.
-mobileboost feature-test start \
+# 1. Build the app, then start a test on that build and stay with it to the verdict.
+mobileboost feature-test run \
   --build app/build/outputs/apk/debug/app-debug.apk \
   --description "Kit search ignores case. On the Kits tab, typing drill finds Drill." \
   --test-plan "1. Open Kits. 2. Search for drill. 3. The Drill kit is listed."
 
-# 2. Wait. Run it again while it exits with 4 (still running).
-mobileboost feature-test wait <featureTestId>
-
-# 3. Exit code 3: the test agent asks. Answer each open question, then wait again.
+# 2. Exit code 3: the test agent asks. Answer each open question, then stay with it again.
 mobileboost feature-test answer <featureTestId> <questionId> "The demo account is in TEST_EMAIL."
+mobileboost feature-test wait <featureTestId> --follow
 
-# 4. Exit code 1: the feature failed. Fix the bugs, build again, retry on the new build.
-mobileboost feature-test retry <featureTestId> --build app/build/outputs/apk/debug/app-debug.apk
+# 3. Exit code 1: the feature failed. Fix the bugs, build again, retry on the new build.
+mobileboost feature-test retry <featureTestId> --follow --build app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Exit codes of `wait`: 0 passed, 1 failed, 3 waiting for your answer, 4 still running,
-5 ended without a pass or fail verdict (read `nextStep`), 2 a refused request.
+`run` does not return until the test is over or the test agent asks a question. A test
+takes 5 to 45 minutes, plus any wait for a free device, which is longer than most shells
+allow one command: run it in the background if your shell tool can, and read its output
+when it exits. Progress lines go to stderr, the result is JSON on stdout.
 
-A test takes 5 to 45 minutes, plus any wait for a free device. `wait` returns after about
-100 seconds so it fits in one shell command; keep calling it. You can do other work in
-between.
+If you cannot run a command in the background, use `feature-test start` and then
+`feature-test wait <featureTestId>` instead: `wait` returns after about 100 seconds with
+exit code 4 while the test is still running, so call it again until it is not.
+
+Exit codes of `run` and `wait`: 0 passed, 1 failed, 3 waiting for your answer, 4 still
+running, 5 ended without a pass or fail verdict (read `nextStep`), 2 a refused request.
 
 Other commands: `feature-test status <id>`, `feature-test cancel <id>`,
 `feature-test list`, `build upload <file>`. Options for `start` include `--platform`,

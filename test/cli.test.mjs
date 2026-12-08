@@ -42,13 +42,13 @@ beforeEach(() => {
   answers = []
 })
 
-async function cli(args, env = {}) {
+async function cli(args, env = {}, io = {}) {
   const out = []
   const err = []
   const code = await run(
     args,
     { MOBILEBOOST_API_KEY: 'mb_live_test_secret', MOBILEBOOST_API_URL: base, ...env },
-    { out: (text) => out.push(text), err: (text) => err.push(text) },
+    { out: (text) => out.push(text), err: (text) => err.push(text), sleep: async () => {}, ...io },
   )
   const stdout = out.join('\n')
   let json = null
@@ -202,6 +202,92 @@ test('answer, retry, cancel, status and list reach their routes', async () => {
   )
   assert.deepEqual(jsonOf(requests[0]), { questionId: 'q1', answer: 'Use the demo account' })
   assert.deepEqual(jsonOf(requests[1]), { minutes: 10, uploadId: 'up2' })
+})
+
+test('run starts a test and stays with it to the verdict', async () => {
+  answers.push({ status: 201, json: { featureTestId: 'ft1', status: 'queued', reportUrl: 'r' } })
+  answers.push({ json: { featureTestId: 'ft1', status: 'waiting_for_device' } })
+  answers.push({
+    json: { featureTestId: 'ft1', status: 'testing', device: 'Pixel 9 15.0', progress: { checksRecorded: 2 } },
+  })
+  answers.push({ json: { featureTestId: 'ft1', status: 'completed', verdict: 'passed' } })
+  const result = await cli(['feature-test', 'run', '--description', 'Kit search'])
+  assert.equal(result.code, EXIT.ok)
+  assert.equal(result.json.verdict, 'passed')
+  assert.deepEqual(
+    requests.map((r) => `${r.method} ${r.url}`),
+    [
+      'POST /feature-tests',
+      'GET /feature-tests/ft1?waitSeconds=40',
+      'GET /feature-tests/ft1?waitSeconds=40',
+      'GET /feature-tests/ft1?waitSeconds=40',
+    ],
+  )
+  assert.match(result.stderr, /waiting_for_device/)
+  assert.match(result.stderr, /testing on Pixel 9 15.0: 2 checks, 0 bugs so far/)
+})
+
+const ASKING = {
+  featureTestId: 'ft1',
+  status: 'waiting_for_answer',
+  openQuestions: [{ questionId: 'q1', question: 'Which account?', reason: 'A sign-in screen' }],
+}
+
+test('a followed test asks its question on the terminal and goes on', async () => {
+  answers.push({ json: ASKING })
+  answers.push({ json: { featureTestId: 'ft1', status: 'testing', answered: 'q1' } })
+  answers.push({ json: { featureTestId: 'ft1', status: 'completed', verdict: 'failed' } })
+  const asked = []
+  const result = await cli(['feature-test', 'wait', 'ft1', '--follow'], {}, {
+    ask: async (prompt) => {
+      asked.push(prompt)
+      return ' The demo account  '
+    },
+  })
+  assert.equal(result.code, EXIT.failed)
+  assert.equal(asked.length, 1)
+  assert.match(result.stderr, /The test agent asks \(q1\): Which account\?/)
+  assert.match(result.stderr, /Why: A sign-in screen/)
+  assert.deepEqual(jsonOf(requests[1]), { questionId: 'q1', answer: 'The demo account' })
+})
+
+test('without a terminal a followed test hands the question back', async () => {
+  answers.push({ json: ASKING })
+  const result = await cli(['feature-test', 'wait', 'ft1', '--follow'])
+  assert.equal(result.code, EXIT.needsAnswer)
+  assert.equal(requests.length, 1)
+  assert.match(result.json.nextStep, /--follow/)
+})
+
+test('skipped questions do not stop a followed test, and are asked about once', async () => {
+  answers.push({ json: ASKING })
+  answers.push({ json: ASKING })
+  answers.push({ json: { featureTestId: 'ft1', status: 'completed', verdict: 'inconclusive' } })
+  const pauses = []
+  const result = await cli(['feature-test', 'wait', 'ft1', '--follow', '--skip-questions'], {}, {
+    ask: async () => assert.fail('must not ask'),
+    sleep: async (ms) => pauses.push(ms),
+  })
+  assert.equal(result.code, EXIT.noVerdict)
+  assert.equal(requests.length, 3)
+  assert.equal(result.stderr.match(/Not answering q1/g).length, 1)
+  assert.deepEqual(pauses, [10000])
+})
+
+test('an empty answer on the terminal skips that question', async () => {
+  answers.push({ json: ASKING })
+  answers.push({ json: ASKING })
+  answers.push({ json: { featureTestId: 'ft1', status: 'completed', verdict: 'passed' } })
+  let asked = 0
+  const result = await cli(['feature-test', 'wait', 'ft1', '--follow'], {}, {
+    ask: async () => {
+      asked += 1
+      return ''
+    },
+  })
+  assert.equal(result.code, EXIT.ok)
+  assert.equal(asked, 1)
+  assert.equal(requests.filter((r) => r.method === 'POST').length, 0)
 })
 
 test('a refused request prints the reason as JSON and exits 2', async () => {

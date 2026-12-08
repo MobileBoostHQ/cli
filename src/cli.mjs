@@ -27,6 +27,8 @@ const MAX_WAIT_SECONDS = 40
 /** Under the two minutes most agents give a shell command by default. */
 const DEFAULT_WAIT_TIMEOUT_SECONDS = 100
 const FINISHED = ['completed', 'incomplete', 'error', 'cancelled']
+/** How often a followed test is read again while a question nobody answers stays open. */
+const OPEN_QUESTION_PAUSE_MS = 10_000
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -42,8 +44,9 @@ class ApiError extends Error {
 const HELP = `mobileboost - have a MobileBoost test agent test your change on a device
 
 Usage:
+  mobileboost feature-test run --description <text> [options]     start and stay to the verdict
   mobileboost feature-test start --description <text> [options]
-  mobileboost feature-test wait <featureTestId> [--timeout <seconds>]
+  mobileboost feature-test wait <featureTestId> [--timeout <seconds> | --follow]
   mobileboost feature-test status <featureTestId>
   mobileboost feature-test answer <featureTestId> <questionId> <answer>
   mobileboost feature-test retry <featureTestId> [--build <file> | --upload-id <id>] [options]
@@ -72,6 +75,12 @@ Start options:
   --tunnel <name>          The MobileBoost Local tunnel the app reaches private hosts through.
   --launch-param <name=value>   Repeatable.
   --wait                   Wait for the result (see "wait").
+  --follow                 Stay until the test is over, however long it takes. "run" is
+                           "start --follow"; "retry" and "wait" take it too. A question from
+                           the test agent is asked on your terminal; without a terminal the
+                           command exits with 3 for you to answer.
+  --skip-questions         With --follow: never stop for a question. The test agent goes on
+                           without the answer and the question is in the report.
 
 Environment:
   MOBILEBOOST_API_KEY      A full-access API key (Settings > API Keys). Required.
@@ -187,7 +196,8 @@ export function nextStep(view) {
       'The test agent is ASKING YOU (see "openQuestions"). Answer each one with ' +
       `\`mobileboost feature-test answer ${id} <questionId> "<answer>"\`, from the code, the ` +
       'PR or your user. Never guess how the app should behave: if only your user knows, ask ' +
-      `them now. Then run \`mobileboost feature-test wait ${id}\` again.`
+      `them now. Then run \`mobileboost feature-test wait ${id}\` again (add --follow to stay ` +
+      'until the test is over).'
     )
   }
   return (
@@ -255,6 +265,11 @@ function parseLaunchParams(values, platform) {
   })
 }
 
+const FOLLOW_OPTIONS = {
+  follow: { type: 'boolean' },
+  'skip-questions': { type: 'boolean' },
+}
+
 const BRIEF_OPTIONS = {
   description: { type: 'string' },
   'test-plan': { type: 'string' },
@@ -267,6 +282,7 @@ const BRIEF_OPTIONS = {
   platform: { type: 'string' },
   wait: { type: 'boolean' },
   timeout: { type: 'string' },
+  ...FOLLOW_OPTIONS,
 }
 
 const START_OPTIONS = {
@@ -320,6 +336,67 @@ async function waitFor(call, id, timeoutSeconds, now = Date.now) {
     if (FINISHED.includes(view.status) || view.status === 'waiting_for_answer') return view
     if (now() >= deadline || hold === 0) return view
   }
+}
+
+/**
+ * Stay with the test until it is over: one command from start to verdict. Progress goes to
+ * stderr. A question is asked on the terminal when there is one to ask on; otherwise the
+ * test is handed back (exit 3) for the caller to answer, unless questions are skipped, in
+ * which case the test agent goes on without the answer and the question lands in the report.
+ */
+async function follow(call, id, io, skipQuestions) {
+  const sleep = io.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+  const passedOver = new Set()
+  let said = ''
+  for (;;) {
+    const view = await call(
+      'GET',
+      `/feature-tests/${encodeURIComponent(id)}?waitSeconds=${MAX_WAIT_SECONDS}`,
+    )
+    const progress = view.progress || {}
+    const line =
+      `${view.status}` +
+      (view.device ? ` on ${view.device}` : '') +
+      (progress.checksRecorded || progress.bugsReported
+        ? `: ${progress.checksRecorded || 0} checks, ${progress.bugsReported || 0} bugs so far`
+        : '')
+    if (line !== said) io.err(line)
+    said = line
+    if (FINISHED.includes(view.status)) return view
+    if (view.status !== 'waiting_for_answer') continue
+    const open = (view.openQuestions || []).filter((q) => !passedOver.has(q.questionId))
+    if (!skipQuestions && !io.ask) return view
+    for (const question of open) {
+      if (skipQuestions) {
+        io.err(`Not answering ${question.questionId}: ${question.question}`)
+        passedOver.add(question.questionId)
+        continue
+      }
+      io.err(`\nThe test agent asks (${question.questionId}): ${question.question}`)
+      if (question.reason) io.err(`Why: ${question.reason}`)
+      const answer = (await io.ask('Your answer (empty to skip): ')).trim()
+      if (!answer) {
+        passedOver.add(question.questionId)
+        continue
+      }
+      await call('POST', `/feature-tests/${encodeURIComponent(id)}/answers`, {
+        json: { questionId: question.questionId, answer },
+      })
+    }
+    // Nothing left to answer here: the test agent moves on by itself, so look again later.
+    if (open.length === 0) await sleep(OPEN_QUESTION_PAUSE_MS)
+  }
+}
+
+/** After a start or a retry: hand the test back at once, wait a while, or stay to the end. */
+async function afterStart(call, started, values, io) {
+  if (values.follow) {
+    io.err(`Started ${started.featureTestId}: ${started.reportUrl}`)
+    return follow(call, started.featureTestId, io, values['skip-questions'])
+  }
+  if (!values.wait) return null
+  io.err(`Started ${started.featureTestId}. Waiting...`)
+  return waitFor(call, started.featureTestId, parseTimeout(values.timeout))
 }
 
 async function briefFields(values, platform) {
@@ -378,9 +455,8 @@ async function start(call, args, io) {
     body.uploadId = values['upload-id']
   }
   const started = await call('POST', '/feature-tests', { json: body })
-  if (!values.wait) return { view: withNextStep(started), code: EXIT.ok }
-  io.err(`Started ${started.featureTestId}. Waiting...`)
-  const view = await waitFor(call, started.featureTestId, parseTimeout(values.timeout))
+  const view = await afterStart(call, started, values, io)
+  if (!view) return { view: withNextStep(started), code: EXIT.ok }
   return { view: withNextStep(view), code: exitCodeFor(view) }
 }
 
@@ -401,9 +477,8 @@ async function retry(call, args, io) {
   const started = await call('POST', `/feature-tests/${encodeURIComponent(id)}/retry`, {
     json: body,
   })
-  if (!values.wait) return { view: withNextStep(started), code: EXIT.ok }
-  io.err(`Started ${started.featureTestId}. Waiting...`)
-  const view = await waitFor(call, started.featureTestId, parseTimeout(values.timeout))
+  const view = await afterStart(call, started, values, io)
+  if (!view) return { view: withNextStep(started), code: EXIT.ok }
   return { view: withNextStep({ ...view, retryOf: started.retryOf }), code: exitCodeFor(view) }
 }
 
@@ -411,11 +486,20 @@ async function featureTest(call, [command, ...args], io) {
   switch (command) {
     case 'start':
       return start(call, args, io)
+    case 'run':
+      // Start and stay to the verdict.
+      return start(call, [...args, '--follow'], io)
     case 'retry':
       return retry(call, args, io)
     case 'wait': {
-      const { values, positionals } = parse(args, { timeout: { type: 'string' } }, 1)
-      const view = await waitFor(call, positionals[0], parseTimeout(values.timeout))
+      const { values, positionals } = parse(
+        args,
+        { timeout: { type: 'string' }, ...FOLLOW_OPTIONS },
+        1,
+      )
+      const view = values.follow
+        ? await follow(call, positionals[0], io, values['skip-questions'])
+        : await waitFor(call, positionals[0], parseTimeout(values.timeout))
       return { view: withNextStep(view), code: exitCodeFor(view) }
     }
     case 'status': {
