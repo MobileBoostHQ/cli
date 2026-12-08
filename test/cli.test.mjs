@@ -535,5 +535,5 @@ test('help lists every command and an unknown one is refused', async () => {
   }
   assert.equal((await cli(['deploy'])).code, EXIT.usage)
   assert.equal((await cli(['feature-test', 'explode'])).code, EXIT.usage)
-  assert.equal((await cli(['--version'])).stdout, '0.1.0')
+  assert.equal((await cli(['--version'])).stdout, '1.0.0')
 })
