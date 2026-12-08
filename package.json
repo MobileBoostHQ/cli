@@ -1,0 +1,44 @@
+{
+  "name": "mobileboost",
+  "version": "1.0.0",
+  "description": "Have a MobileBoost test agent test your change on a real device, from a terminal or a coding agent.",
+  "type": "module",
+  "bin": {
+    "mobileboost": "bin/mobileboost.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "skill",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "prepublishOnly": "node --test"
+  },
+  "license": "MIT",
+  "author": "MobileBoost",
+  "homepage": "https://docs.mobileboost.io/pr-test-agent/cli",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MobileBoostHQ/cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MobileBoostHQ/cli/issues"
+  },
+  "keywords": [
+    "mobileboost",
+    "mobile",
+    "testing",
+    "ios",
+    "android",
+    "cli",
+    "coding-agent"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}
