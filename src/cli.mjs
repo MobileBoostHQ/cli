@@ -128,7 +128,7 @@ function client(env, fetchImpl) {
       const detail = data && data.detail !== undefined ? data.detail : text.slice(0, 300)
       throw new ApiError(
         response.status,
-        typeof detail === 'string' ? detail : JSON.stringify(detail),
+        typeof detail === 'string' ? detail : validationText(detail),
       )
     }
     return data
@@ -470,6 +470,18 @@ export function instructionsFrom(skill) {
  * Run one command. `io.out` takes the JSON result, `io.err` what is meant
  * for a person. Returns the exit code.
  */
+/** A 422 names each wrong field as {loc, msg}: say "minutes: ..." rather than print the JSON. */
+function validationText(detail) {
+  if (!Array.isArray(detail)) return JSON.stringify(detail)
+  return detail
+    .map((item) => {
+      const field = (item?.loc || []).filter((part) => part !== 'body' && part !== 'query')
+      const message = item?.type === 'extra_forbidden' ? 'is not a field of this request' : item?.msg
+      return field.length ? `${field.join('.')}: ${message}` : String(message)
+    })
+    .join('; ')
+}
+
 export async function run(argv, env, io, fetchImpl = fetch) {
   const [group, ...rest] = argv
   try {

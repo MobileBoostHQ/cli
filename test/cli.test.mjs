@@ -211,6 +211,24 @@ test('a refused request prints the reason as JSON and exits 2', async () => {
   assert.deepEqual(result.json, { error: 'This organisation has used its 100 tests', status: 429 })
 })
 
+test('a field the API refuses is named, not printed as raw JSON', async () => {
+  answers.push({
+    status: 422,
+    json: {
+      detail: [
+        { type: 'extra_forbidden', loc: ['body', 'virtual'], msg: 'Extra inputs are not permitted' },
+        { type: 'int_parsing', loc: ['body', 'minutes'], msg: 'Input should be a valid integer' },
+      ],
+    },
+  })
+  const result = await cli(['feature-test', 'start', '--description', 'x'])
+  assert.equal(result.code, EXIT.usage)
+  assert.deepEqual(result.json, {
+    error: 'virtual: is not a field of this request; minutes: Input should be a valid integer',
+    status: 422,
+  })
+})
+
 test('a server that cannot be reached is an error, not a crash', async () => {
   const result = await cli(['feature-test', 'list'], { MOBILEBOOST_API_URL: 'http://127.0.0.1:9' })
   assert.equal(result.code, EXIT.usage)
