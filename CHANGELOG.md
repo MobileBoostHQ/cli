@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.1 (not released yet)
+## 1.0.1 (2026-12-08)
 
 - `skill install` writes the skill for you alone, to `~/.claude/skills/`. `--project`
   writes it to `.claude/skills/` at the top of the repository, for the whole team.
